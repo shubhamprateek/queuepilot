@@ -4,7 +4,7 @@ A mobile-friendly durable job queue lab in Go. Submit a synthetic word-count or 
 
 ## Run locally
 
-With Go 1.24 or newer:
+With Go 1.25 or newer:
   
 ```sh
 go run .
@@ -30,17 +30,58 @@ curl http://127.0.0.1:8080/api/jobs/1
 - `POST /api/jobs`: returns 201 for new job and 200 for a retry with the identical validated input and key. Conflicting input under the same key returns 409. Keys are not authentication tokens or credentials; use an arbitrary synthetic identifier.
 - `GET /api/jobs`: returns all retained jobs and capacity. `GET /api/jobs/{id}`: scoped detail.
 - `POST /api/jobs/{id}/redrive`: JSON `{"version":3}` (replace with currently observed version). Only dead letters, fewer than three prior redrives, and matching version are eligible. Repeated/stale calls return 409.
-- `GET /healthz`: process health only; does not check external sources.
+- `GET /healthz`: process health only. `GET /readyz`: storage read readiness and API admission availability; 503 during an outage or saturation.
 
 Input size 4 KiB and request size 32 KiB; ambiguous duplicate JSON fields (including case aliases), invalid UTF-8 and unknown fields are rejected; queue retains at most 200 jobs and rejects new work at capacity. No silent eviction, deletion or unlimited retention. To reset the test lab, stop the process and move the private data file aside; this removes its idempotency history. CSV record count follows Go's standard CSV reader, including a header as a record. Inconsistent field counts fail and retry. Empty records and whitespace splitting follow the respective standard Go parsers. Failure simulation is deterministic for each run and is deliberately exposed in the UI.
 
 ## Queue semantics
 
-The server saves a complete snapshot to a temporary file, syncs it, then atomically renames it over the prior file before publishing the new in-memory state. Directory sync is best effort. A mutex serializes all mutations; **run exactly one process per database file**. This is durable local storage, not a distributed queue or a multi-replica store. Protect and back up the volume privately.
+The default local server saves a complete snapshot to a temporary file, syncs it, then atomically renames it over the prior file before publishing the new in-memory state. Directory sync is best effort. A mutex serializes all mutations; **run exactly one process per database file**. This local mode is durable single-instance storage, not a multi-replica store. Protect and back up the volume privately.
 
-A worker gets work by eligible time (FIFO tie-break by submission order). Claiming increments attempts and the version, records a five-second lease, and persists that transition. After a failure or expired lease, backoff is 1 or 2 seconds before retry; after 3 attempts the job is dead-lettered. A restart reloads the saved lease and recovers expired claims. Completion only succeeds if the observed version matches the active, unexpired running lease. Late workers cannot overwrite newer claims. Interrupted work can be executed again; this is **at-least-once** processing subject to the bounded attempt budget, not exactly-once. The tasks are pure so replay has no external side effects. A server clock discontinuity can shift wall-clock lease deadlines.
+A worker gets work by eligible time (FIFO tie-break by submission order). Claiming increments attempts and the version, records a five-second lease, and persists that transition. After a failure or expired lease, backoff is 1 or 2 seconds before retry; after 3 attempts the job is dead-lettered. A restart reloads the saved lease and recovers expired claims. Completion only succeeds if the observed version matches the active, unexpired running lease. Late workers cannot overwrite newer claims. Interrupted work can be executed again; this is **at-least-once** processing subject to the bounded attempt budget, not exactly-once. The tasks are pure so replay has no external side effects. A clock discontinuity can shift wall-clock lease deadlines; shared storage uses the primary database clock rather than inconsistent application clocks.
 
-The input fingerprint is SHA-256 of the validated typed JSON specification. It protects duplicate submission semantics, not confidentiality. Input and counts are stored locally; do not supply secrets or actual customer data. App logs do not include request bodies.
+The input fingerprint is SHA-256 of the validated typed JSON specification. It protects duplicate submission semantics, not confidentiality. Input and counts are stored in the selected database; do not supply secrets or actual customer data. App logs do not include request bodies.
+
+## Optional shared PostgreSQL queue
+
+To operate independent QueuePilot processes against one dedicated shared
+PostgreSQL database, inject its connection URL through the runtime secret
+`QUEUEPILOT_POSTGRES_URL`. Do not put the URL or credentials in code.
+Use `sslmode=verify-full` and a trusted CA; only explicit loopback IPs allow
+`sslmode=disable` for disposable local tests. A restricted database owner
+must be able to initialize the dedicated `queuepilot` schema. The same
+application password and HTTPS origin must be configured on all replicas
+behind ingress. The default JSON-file mode remains unchanged; there is no
+silent fallback to JSON if PostgreSQL cannot start. No existing JSON file
+is read or migrated in shared mode.
+
+The primary serializes admissions using a transaction-scoped advisory lock:
+a duplicate key is checked before the capacity count, then at most 200
+retained jobs can be admitted across processes. A unique case-sensitive
+key preserves idempotency and the immutable typed input. Input is BYTEA to
+preserve valid UTF-8 including NUL. Database-generated IDs are monotonic
+allocations and may have gaps after aborted transactions; never infer count
+from the largest ID.
+
+Claim transactions recover expired leases and use row locks with
+`FOR UPDATE SKIP LOCKED`, so a locked job does not block unrelated work.
+Available-time order with ID tie-break applies among unlocked eligible jobs.
+Claims, completions and redrives share the same state transition rules as
+the local mode. Row locks and a version fence protect completion; validity
+uses the primary clock sampled after obtaining the lock. All mutations
+acknowledge only after commit. Interrupted commits can have an ambiguous
+outcome: check job state or reuse the same submission key, rather than
+creating a replacement indiscriminately. The pure tasks remain at-least-once
+within the bounded retry budget, not exactly-once.
+
+Each process has a bounded eight-connection pool, a three-second connect
+timeout, ten-second startup bound, three-second operation contexts and
+sixteen admitted API requests. A worker backs off to four seconds during
+storage errors; liveness remains independent from readiness.
+PostgreSQL readiness checks table read access, not future write success,
+disk space or HA. Local file operations may outlast context cancellation.
+Independent database replicas, failover, data migration, backup/restore,
+retention and production deployment remain outside this implementation.
 
 ## Container / private hosting
 
@@ -49,7 +90,7 @@ docker build -t queuepilot .
 docker volume create queuepilot-data
 ```
 
-Run one container behind an HTTPS reverse proxy, preserve the Host header, set `QUEUEPILOT_ORIGIN` to the exact HTTPS public origin, and inject a unique, strong password (at least 16 bytes) as `QUEUEPILOT_PASSWORD` at runtime. The username is `queuepilot`. Never commit the password. Mount a persistent volume at /data, writable by UID 10001. Do not expose the container's raw HTTP port to the internet. `QUEUEPILOT_LISTEN` defaults to 127.0.0.1:8080 locally and 0.0.0.0:8080 in the image; `QUEUEPILOT_DATA` defaults to data/queue.json locally. A non-loopback configuration requires HTTPS origin and Basic Auth. Host validation, JSON-only POSTs and Origin/Fetch Metadata checks protect browser mutations. Basic Auth depends on HTTPS. Use a private deployment or ingress access controls; no live deployment is configured. Sleeping or ephemeral free instances are unsuitable if durable background work matters.
+Run one container in local-file mode (or independent containers using the shared PostgreSQL adapter) behind an HTTPS reverse proxy, preserve the Host header, set `QUEUEPILOT_ORIGIN` to the exact HTTPS public origin, and inject a unique, strong password (at least 16 bytes) as `QUEUEPILOT_PASSWORD` at runtime. The username is `queuepilot`. Never commit the password. In local-file mode mount a persistent volume at /data, writable by UID 10001; in shared mode protect the separately provisioned database and use verified TLS. Do not expose the container's raw HTTP port to the internet. `QUEUEPILOT_LISTEN` defaults to 127.0.0.1:8080 locally and 0.0.0.0:8080 in the image; `QUEUEPILOT_DATA` defaults to data/queue.json locally. A non-loopback configuration requires HTTPS origin and Basic Auth. Host validation, JSON-only POSTs and Origin/Fetch Metadata checks protect browser mutations. Basic Auth depends on HTTPS. Use a private deployment or ingress access controls; no live deployment is configured. Sleeping or ephemeral free instances are unsuitable if durable background work matters.
 
 ## Tests
 
@@ -58,3 +99,14 @@ go test -race ./...
 go vet ./...
 go build .
 ```
+
+Integration testing is opt-in. Create a fresh, empty, disposable local
+PostgreSQL database named `queuepilot_test_...`, set its loopback URL using
+`QUEUEPILOT_TEST_POSTGRES_URL` with `sslmode=disable`, and run
+`go test -race -run TestPostgresDistributedQueue -count=1`. The integration
+suite initializes its schema, writes synthetic data and fills capacity;
+never run it against real data. It tests independent pools, competing
+idempotent submits and claims, late completion fencing after actual lease
+expiry, expired lease recovery, cancellation, skip-locked concurrency,
+bounded retries, competing redrives, global capacity and replacement
+replica reads. The database is still a single dependency, not proven HA.

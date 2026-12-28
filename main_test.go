@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -55,6 +57,7 @@ func TestAPIValidationAuthAndIdempotency(t *testing.T) {
 		{"POST", "/api/jobs", `{"kind":"word_count","input":"changed","fail_attempts":0}`, "key", pass, origin, "", 409},
 		{"GET", "/api/jobs/1", "", "", pass, "", "", 200},
 		{"GET", "/api/jobs/2", "", "", pass, "", "", 404},
+		{"GET", "/api/jobs/2147483648", "", "", pass, "", "", 404},
 		{"POST", "/api/jobs/1/redrive", `{"version":1,"Version":2}`, "", pass, origin, "same-origin", 400},
 		{"POST", "/api/jobs/1/redrive", `{"version":1}`, "", pass, origin, "same-origin", 409},
 		{"GET", "/", "", "", pass, "", "", 200},
@@ -118,5 +121,37 @@ func TestConfigurationRequiresProtectionForRemote(t *testing.T) {
 	t.Setenv("QUEUEPILOT_PASSWORD", "synthetic-test-password")
 	if _, _, _, err := configuration(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type unavailableQueue struct{ queueStore }
+
+func (unavailableQueue) listJobs(context.Context) ([]Job, error) {
+	return nil, errors.New("synthetic database failure")
+}
+func (unavailableQueue) getJob(context.Context, int) (Job, error) {
+	return Job{}, errors.New("synthetic database failure")
+}
+func (unavailableQueue) ready(context.Context) error { return errors.New("synthetic database failure") }
+
+func TestUnavailableQueueAndAdmission(t *testing.T) {
+	a := app{q: unavailableQueue{}, origin: "http://127.0.0.1", host: "127.0.0.1", apiSlots: make(chan struct{}, 1)}
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/healthz", 200}, {"/readyz", 503}, {"/api/jobs", 503}, {"/api/jobs/1", 503},
+	} {
+		w := httptest.NewRecorder()
+		a.ServeHTTP(w, httptest.NewRequest("GET", a.origin+tc.path, nil))
+		if w.Code != tc.want || strings.Contains(w.Body.String(), "synthetic database failure") {
+			t.Fatalf("%s status=%d", tc.path, w.Code)
+		}
+	}
+	a.apiSlots <- struct{}{}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest("GET", a.origin+"/api/jobs", nil))
+	if w.Code != 503 || w.Header().Get("Retry-After") != "1" {
+		t.Fatal("overload not rejected")
 	}
 }

@@ -252,13 +252,7 @@ func (q *Queue) claim(now time.Time) (Job, bool, error) {
 	}
 	if selected >= 0 {
 		j := &next[selected]
-		j.State = "running"
-		j.Attempts++
-		j.TotalAttempts++
-		j.Version++
-		j.Updated = now
-		j.LeaseUntil = now.Add(leaseDuration)
-		j.Error = ""
+		markClaimed(j, now)
 		changed = true
 	}
 	if changed {
@@ -272,6 +266,49 @@ func (q *Queue) claim(now time.Time) (Job, bool, error) {
 	return next[selected], true, nil
 }
 
+// These transitions are shared by the file and transactional adapters.
+func markClaimed(j *Job, now time.Time) {
+	j.State = "running"
+	j.Attempts++
+	j.TotalAttempts++
+	j.Version++
+	j.Updated = now.UTC()
+	j.LeaseUntil = now.Add(leaseDuration).UTC()
+	j.Error = ""
+}
+func applyFinish(j *Job, version, result int, why string, now time.Time) error {
+	if j.State != "running" || j.Version != version || !now.Before(j.LeaseUntil) {
+		return errState
+	}
+	if why != "" {
+		retry(j, now, why)
+	} else {
+		if result < 0 {
+			return errors.New("negative job result")
+		}
+		j.State = "succeeded"
+		j.Updated = now.UTC()
+		j.LeaseUntil = time.Time{}
+		j.Result = &result
+		j.Error = ""
+	}
+	return nil
+}
+func applyRedrive(j *Job, version int, now time.Time) error {
+	if j.State != "dead_letter" || j.Version != version || j.Redrives >= maxRedrives {
+		return errState
+	}
+	j.State = "queued"
+	j.Attempts = 0
+	j.Redrives++
+	j.Updated = now.UTC()
+	j.Available = now.UTC()
+	j.Error = ""
+	j.Result = nil
+	j.LeaseUntil = time.Time{}
+	return nil
+}
+
 // A stale worker cannot overwrite a re-claimed, completed, or expired job.
 func (q *Queue) finish(id, version int, result int, why string, now time.Time) error {
 	q.mu.Lock()
@@ -279,21 +316,9 @@ func (q *Queue) finish(id, version int, result int, why string, now time.Time) e
 	if id < 1 || id > len(q.jobs) {
 		return errNotFound
 	}
-	old := q.jobs[id-1]
-	if old.State != "running" || old.Version != version || !now.Before(old.LeaseUntil) {
-		return errState
-	}
 	next := cloneJobs(q.jobs)
-	j := &next[id-1]
-	now = now.UTC()
-	if why != "" {
-		retry(j, now, why)
-	} else {
-		j.State = "succeeded"
-		j.Updated = now
-		j.LeaseUntil = time.Time{}
-		j.Result = &result
-		j.Error = ""
+	if err := applyFinish(&next[id-1], version, result, why, now); err != nil {
+		return err
 	}
 	return q.save(next)
 }
@@ -303,20 +328,11 @@ func (q *Queue) redrive(id, expectedVersion int, now time.Time) (Job, error) {
 	if id < 1 || id > len(q.jobs) {
 		return Job{}, errNotFound
 	}
-	old := q.jobs[id-1]
-	if old.State != "dead_letter" || old.Version != expectedVersion || old.Redrives >= maxRedrives {
-		return Job{}, errState
-	}
 	next := cloneJobs(q.jobs)
 	j := &next[id-1]
-	j.State = "queued"
-	j.Attempts = 0
-	j.Redrives++
-	j.Updated = now.UTC()
-	j.Available = now.UTC()
-	j.Error = ""
-	j.Result = nil
-	j.LeaseUntil = time.Time{}
+	if err := applyRedrive(j, expectedVersion, now); err != nil {
+		return Job{}, err
+	}
 	if err := q.save(next); err != nil {
 		return Job{}, err
 	}
