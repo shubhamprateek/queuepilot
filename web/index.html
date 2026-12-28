@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="light"><title>QueuePilot | Durable task queue</title><link rel="stylesheet" href="/style.css"><script src="/app.js" defer></script></head>
+<body><main>
+<header><p class="eyebrow">DURABLE JOB QUEUE · LOCAL LAB</p><h1>QueuePilot</h1><p>Put a synthetic task in the queue, follow its attempts and inspect its outcome.</p></header>
+<section aria-labelledby="submit-title"><h2 id="submit-title">Submit a job</h2>
+<p>Use made-up text or CSV only. No scripts, URLs, credentials or personal data.</p>
+<form id="job-form">
+<label for="kind">Task</label><select id="kind"><option value="word_count">Word count</option><option value="csv_count">CSV record count (includes header, if present)</option></select>
+<label for="input">Synthetic input</label><textarea id="input" rows="4" required maxlength="4096" aria-describedby="input-help"></textarea><p id="input-help" class="muted">Maximum 4 KiB of UTF-8.</p>
+<label for="fail-attempts">Simulated failures before success</label><select id="fail-attempts"><option value="0">None</option><option value="1">First attempt</option><option value="2">First two attempts</option><option value="3">Every attempt (dead letter)</option></select>
+<label for="key">Idempotency key</label><div class="key-group"><input id="key" maxlength="64" required autocomplete="off" autocapitalize="none" spellcheck="false"><button type="button" id="new-key" class="secondary">New key</button></div>
+<p class="muted">Keep the same key and input to retry an uncertain submission without creating a second job. Use a new key for a new job.</p>
+<div class="actions"><button id="submit" type="submit">Submit job</button><button id="sample" class="secondary" type="button">Load sample</button></div>
+</form><p id="submit-state" role="status"></p></section>
+<section aria-labelledby="queue-title"><div class="group"><h2 id="queue-title">Queue</h2><button id="refresh" type="button" class="secondary">Refresh</button></div>
+<p class="muted">Three attempts per run, short retry backoff and durable worker leases. Refreshing never changes jobs.</p>
+<ul id="counts" class="counts" aria-label="Queue totals"></ul>
+<label for="filter">Filter status</label><select id="filter"><option value="">All jobs</option><option value="queued">Queued / waiting for retry</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="dead_letter">Dead letter</option></select>
+<label class="toggle"><input type="checkbox" id="auto" checked> Refresh automatically</label>
+<p id="queue-state" role="status"></p><p id="redrive-state" role="status"></p><div id="jobs"></div></section>
+<footer><p>Single-process queue, at-least-once execution, no outbound tasks. Retries are intentional. A dead-letter job can be redriven explicitly, up to three times.</p></footer>
+</main></body></html>

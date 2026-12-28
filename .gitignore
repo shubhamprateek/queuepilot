@@ -1,0 +1,6 @@
+/data/
+/queuepilot
+*.tmp
+*.log
+.env
+.env.*
