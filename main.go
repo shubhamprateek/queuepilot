@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"mime"
 	"net"
 	"net/http"
@@ -52,26 +53,49 @@ func execute(j Job) (int, string) {
 		return 0, "unsupported task"
 	}
 }
-func worker(ctx context.Context, q *Queue) {
-	ticker := time.NewTicker(250 * time.Millisecond)
-	defer ticker.Stop()
+
+const (
+	storeTimeout   = 3 * time.Second
+	workerInterval = 250 * time.Millisecond
+)
+
+func worker(ctx context.Context, q queueStore) {
+	wait := workerInterval
 	for {
+		timer := time.NewTimer(wait)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-ticker.C:
-			j, ok, err := q.claim(time.Now())
-			if err != nil {
-				log.Print("queue claim failed")
-				continue
+		case <-timer.C:
+		}
+		op, cancel := context.WithTimeout(ctx, storeTimeout)
+		j, ok, err := q.claimJob(op)
+		cancel()
+		if err != nil {
+			if ctx.Err() != nil {
+				return
 			}
-			if !ok {
-				continue
+			// Back off on a dependency outage rather than continuously
+			// flooding the primary or logs. A lost claim response leaves
+			// a lease for later recovery, not an automatic replay.
+			if wait == workerInterval {
+				log.Print("queue claim unavailable")
 			}
-			n, why := execute(j)
-			if err := q.finish(j.ID, j.Version, n, why, time.Now()); err != nil {
-				log.Print("queue finish deferred or stale")
-			}
+			wait = min(wait*2, 4*time.Second)
+			continue
+		}
+		wait = workerInterval
+		if !ok {
+			continue
+		}
+		n, why := execute(j)
+		op, cancel = context.WithTimeout(ctx, storeTimeout)
+		err = q.finishJob(op, j.ID, j.Version, n, why)
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Print("queue finish unconfirmed or stale")
+			wait = 2 * time.Second
 		}
 	}
 }
@@ -81,8 +105,9 @@ func equal(a, b string) bool {
 }
 
 type app struct {
-	q                      *Queue
+	q                      queueStore
 	origin, host, password string
+	apiSlots               chan struct{}
 }
 
 func jsonReply(w http.ResponseWriter, status int, v any) {
@@ -92,6 +117,13 @@ func jsonReply(w http.ResponseWriter, status int, v any) {
 }
 func errorReply(w http.ResponseWriter, status int, message string) {
 	jsonReply(w, status, map[string]string{"error": message})
+}
+
+// Database outages and timeouts must not masquerade as missing jobs or
+// successful empty lists. Never expose database errors or retry a write
+// with an ambiguous commit result.
+func storageError(w http.ResponseWriter, message string) {
+	errorReply(w, http.StatusServiceUnavailable, message)
 }
 
 // Reject ambiguous object fields before the typed decoder accepts them.
@@ -166,7 +198,20 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		errorReply(w, 403, "unexpected host")
 		return
 	}
-	if r.Method == "GET" && r.URL.Path == "/healthz" {
+	if r.URL.Path == "/healthz" || r.URL.Path == "/readyz" {
+		if r.Method != http.MethodGet {
+			h.Set("Allow", "GET")
+			errorReply(w, 405, "method not allowed")
+			return
+		}
+		if r.URL.Path == "/readyz" {
+			ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+			defer cancel()
+			if (a.apiSlots != nil && len(a.apiSlots) == cap(a.apiSlots)) || a.q.ready(ctx) != nil {
+				errorReply(w, 503, "not ready")
+				return
+			}
+		}
 		jsonReply(w, 200, map[string]string{"status": "ok"})
 		return
 	}
@@ -188,10 +233,30 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if r.URL.Path == "/api/jobs" || strings.HasPrefix(r.URL.Path, "/api/jobs/") {
+		if a.apiSlots != nil {
+			select {
+			case a.apiSlots <- struct{}{}:
+				defer func() { <-a.apiSlots }()
+			default:
+				h.Set("Retry-After", "1")
+				errorReply(w, 503, "service busy")
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), storeTimeout)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
 	if r.URL.Path == "/api/jobs" {
 		switch r.Method {
 		case "GET":
-			jsonReply(w, 200, map[string]any{"jobs": a.q.list(), "capacity": maxJobs, "max_attempts": maxAttempts, "max_redrives": maxRedrives})
+			jobs, err := a.q.listJobs(r.Context())
+			if err != nil {
+				storageError(w, "queue unavailable")
+				return
+			}
+			jsonReply(w, 200, map[string]any{"jobs": jobs, "capacity": maxJobs, "max_attempts": maxAttempts, "max_redrives": maxRedrives})
 		case "POST":
 			var spec Spec
 			if !decode(w, r, &spec) {
@@ -206,12 +271,12 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				errorReply(w, 400, err.Error())
 				return
 			}
-			j, reused, err := a.q.submit(key[0], spec, time.Now())
+			j, reused, err := a.q.submitJob(r.Context(), key[0], spec)
 			if err != nil {
 				if errors.Is(err, errConflict) || errors.Is(err, errCapacity) {
 					errorReply(w, 409, err.Error())
 				} else {
-					errorReply(w, 500, "could not persist job")
+					storageError(w, "job submission unconfirmed")
 				}
 				return
 			}
@@ -230,7 +295,7 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/api/jobs/") {
 		raw, redrive := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/api/jobs/"), "/redrive")
 		id, err := strconv.Atoi(raw)
-		if err != nil || id < 1 || strconv.Itoa(id) != raw {
+		if err != nil || id < 1 || id > math.MaxInt32 || strconv.Itoa(id) != raw {
 			errorReply(w, 404, "job not found")
 			return
 		}
@@ -245,7 +310,7 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				errorReply(w, 400, "supply the last observed version")
 				return
 			}
-			j, err := a.q.redrive(id, body.Version, time.Now())
+			j, err := a.q.redriveJob(r.Context(), id, body.Version)
 			if err != nil {
 				switch {
 				case errors.Is(err, errNotFound):
@@ -253,7 +318,7 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				case errors.Is(err, errState):
 					errorReply(w, 409, err.Error())
 				default:
-					errorReply(w, 500, "could not persist redrive")
+					storageError(w, "redrive unconfirmed")
 				}
 				return
 			}
@@ -261,9 +326,13 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if !redrive && r.Method == "GET" {
-			j, err := a.q.get(id)
+			j, err := a.q.getJob(r.Context(), id)
 			if err != nil {
-				errorReply(w, 404, "job not found")
+				if errors.Is(err, errNotFound) {
+					errorReply(w, 404, "job not found")
+				} else {
+					storageError(w, "queue unavailable")
+				}
 				return
 			}
 			jsonReply(w, 200, map[string]any{"job": j})
@@ -342,20 +411,21 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	q, err := openQueue(env("QUEUEPILOT_DATA", "data/queue.json"))
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	q, closeStore, err := configureStore(ctx, env("QUEUEPILOT_DATA", "data/queue.json"), os.Getenv("QUEUEPILOT_POSTGRES_URL"))
 	if err != nil {
 		log.Fatal("open queue: ", err)
 	}
+	defer closeStore()
 	u, _ := url.Parse(origin)
 	listener, err := net.Listen("tcp", listen)
 	if err != nil {
 		log.Fatal("listen: ", err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 	done := make(chan struct{})
 	go func() { worker(ctx, q); close(done) }()
-	server := http.Server{Addr: listen, Handler: app{q: q, origin: origin, host: u.Host, password: password},
+	server := http.Server{Addr: listen, Handler: app{q: q, origin: origin, host: u.Host, password: password, apiSlots: make(chan struct{}, 16)},
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 10 * time.Second, WriteTimeout: 15 * time.Second, IdleTimeout: 30 * time.Second, MaxHeaderBytes: 16 << 10}
 	shutdownDone := make(chan struct{})
 	go func() {

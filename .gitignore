@@ -4,3 +4,7 @@
 *.log
 .env
 .env.*
+
+*.key
+*.pem
+*.crt
