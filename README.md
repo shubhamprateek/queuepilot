@@ -36,9 +36,15 @@ Input size 4 KiB and request size 32 KiB; ambiguous duplicate JSON fields (inclu
 
 ## Queue semantics
 
-The default local server saves a complete snapshot to a temporary file, syncs it, then atomically renames it over the prior file before publishing the new in-memory state. Directory sync is best effort. A mutex serializes all mutations; **run exactly one process per database file**. This local mode is durable single-instance storage, not a multi-replica store. Protect and back up the volume privately.
+The default local server saves a complete snapshot to a temporary file, syncs it, then atomically renames it over the prior file before publishing the new in-memory state. Directory sync is best effort. A cancelable gate serializes reads and mutations; **run exactly one process per database file**. This local mode is durable single-instance storage, not a multi-replica store. Protect and back up the volume privately.
 
-A worker gets work by eligible time (FIFO tie-break by submission order). Claiming increments attempts and the version, records a five-second lease, and persists that transition. After a failure or expired lease, backoff is 1 or 2 seconds before retry; after 3 attempts the job is dead-lettered. A restart reloads the saved lease and recovers expired claims. Completion only succeeds if the observed version matches the active, unexpired running lease. Late workers cannot overwrite newer claims. Interrupted work can be executed again; this is **at-least-once** processing subject to the bounded attempt budget, not exactly-once. The tasks are pure so replay has no external side effects. A clock discontinuity can shift wall-clock lease deadlines; shared storage uses the primary database clock rather than inconsistent application clocks.
+Local requests waiting for the snapshot gate honor their context deadlines,
+including readiness probes. An admitted mutation checks cancellation before
+persisting and before rename. An already-running filesystem call may outlast
+cancellation, and cancellation can race the atomic commit. If a client loses
+the response, check state or retry with the same idempotency key.
+
+A worker gets work by eligible time (FIFO tie-break by submission order). Claiming increments attempts and the version, records a five-second lease, and persists that transition. After a failure or expired lease, backoff is 1 or 2 seconds before retry; after 3 attempts the job is dead-lettered. A restart reloads the saved lease and recovers expired claims. Local operations sample wall time after acquiring the snapshot gate, so waiting for another operation cannot make an expired lease appear valid. Completion only succeeds if the observed version matches the active, unexpired running lease. Late workers cannot overwrite newer claims. Interrupted work can be executed again; this is **at-least-once** processing subject to the bounded attempt budget, not exactly-once. The tasks are pure so replay has no external side effects. A clock discontinuity can shift wall-clock lease deadlines; shared storage uses the primary database clock rather than inconsistent application clocks.
 
 The input fingerprint is SHA-256 of the validated typed JSON specification. It protects duplicate submission semantics, not confidentiality. Input and counts are stored in the selected database; do not supply secrets or actual customer data. App logs do not include request bodies.
 
@@ -79,7 +85,7 @@ timeout, ten-second startup bound, three-second operation contexts and
 sixteen admitted API requests. A worker backs off to four seconds during
 storage errors; liveness remains independent from readiness.
 PostgreSQL readiness checks table read access, not future write success,
-disk space or HA. Local file operations may outlast context cancellation.
+disk space or HA.
 Independent database replicas, failover, data migration, backup/restore,
 retention and production deployment remain outside this implementation.
 

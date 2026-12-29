@@ -20,48 +20,29 @@ type queueStore interface {
 
 var _ queueStore = (*Queue)(nil)
 
-// These methods preserve the local adapter's deterministic time-based API
-// for unit tests. Local file commits are synchronous and cannot be forcibly
-// interrupted once a filesystem operation starts.
+// Sample wall time inside the local adapter, only after acquiring ownership.
+// A waiting operation can time out without acquiring the gate or mutating
+// the snapshot. The PostgreSQL adapter uses its primary clock instead.
 func (q *Queue) submitJob(ctx context.Context, key string, spec Spec) (Job, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return Job{}, false, err
-	}
-	return q.submit(key, spec, time.Now())
-}
-func (q *Queue) listJobs(ctx context.Context) ([]Job, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return q.list(), nil
-}
-func (q *Queue) getJob(ctx context.Context, id int) (Job, error) {
-	if err := ctx.Err(); err != nil {
-		return Job{}, err
-	}
-	return q.get(id)
+	return q.submitWithClock(ctx, key, spec, time.Now)
 }
 func (q *Queue) claimJob(ctx context.Context) (Job, bool, error) {
-	if err := ctx.Err(); err != nil {
-		return Job{}, false, err
-	}
-	return q.claim(time.Now())
+	return q.claimWithClock(ctx, time.Now)
 }
 func (q *Queue) finishJob(ctx context.Context, id, version, result int, why string) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	return q.finish(id, version, result, why, time.Now())
+	return q.finishWithClock(ctx, id, version, result, why, time.Now)
 }
 func (q *Queue) redriveJob(ctx context.Context, id, version int) (Job, error) {
-	if err := ctx.Err(); err != nil {
-		return Job{}, err
-	}
-	return q.redrive(id, version, time.Now())
+	return q.redriveWithClock(ctx, id, version, time.Now)
 }
 func (q *Queue) ready(ctx context.Context) error {
-	// Loaded local state is available; this does not test future disk writes.
-	return ctx.Err()
+	// Confirm the loaded snapshot is accessible within the probe deadline.
+	// This does not test future disk writes.
+	if err := q.lock(ctx); err != nil {
+		return err
+	}
+	q.unlock()
+	return nil
 }
 
 func configureStore(ctx context.Context, path, dsn string) (queueStore, func() error, error) {

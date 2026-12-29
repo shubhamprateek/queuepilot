@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -10,7 +11,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sync"
 	"time"
 	"unicode/utf8"
 )
@@ -74,7 +74,7 @@ type Job struct {
 }
 
 type Queue struct {
-	mu   sync.Mutex
+	gate chan struct{}
 	path string
 	jobs []Job
 }
@@ -83,7 +83,7 @@ func openQueue(path string) (*Queue, error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	q := &Queue{path: path, jobs: []Job{}}
+	q := &Queue{gate: make(chan struct{}, 1), path: path, jobs: []Job{}}
 	f, err := os.Open(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return q, nil
@@ -136,9 +136,32 @@ func validJobState(j Job) bool {
 	}
 }
 
+// A single owner serializes both reads and writes, but waiting for that
+// ownership is cancelable. Check again after acquisition: select may choose
+// the free gate even when cancellation is also ready.
+func (q *Queue) lock(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case q.gate <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			q.unlock()
+			return err
+		}
+		return nil
+	}
+}
+
+func (q *Queue) unlock() { <-q.gate }
+
 // All mutations save a complete next snapshot before swapping the in-memory
 // state, keeping the file and API consistent. Run one process per data file.
-func (q *Queue) save(next []Job) error {
+// Filesystem calls cannot be interrupted; honor cancellation before writing
+// and again before the atomic rename. After rename, acknowledge the commit.
+func (q *Queue) save(ctx context.Context, next []Job) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	f, err := os.CreateTemp(filepath.Dir(q.path), ".queuepilot-*.tmp")
 	if err != nil {
 		return err
@@ -153,6 +176,9 @@ func (q *Queue) save(next []Job) error {
 		return err
 	}
 	if err = f.Close(); err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
 		return err
 	}
 	if err = os.Rename(f.Name(), q.path); err != nil {
@@ -177,15 +203,17 @@ func cloneJobs(jobs []Job) []Job {
 	}
 	return next
 }
-func (q *Queue) submit(key string, spec Spec, now time.Time) (Job, bool, error) {
+func (q *Queue) submitWithClock(ctx context.Context, key string, spec Spec, clock func() time.Time) (Job, bool, error) {
 	if !keyPattern.MatchString(key) {
 		return Job{}, false, errors.New("idempotency key must be 1–64 ASCII letters, digits, dots, underscores or hyphens")
 	}
 	if err := spec.validate(); err != nil {
 		return Job{}, false, err
 	}
-	q.mu.Lock()
-	defer q.mu.Unlock()
+	if err := q.lock(ctx); err != nil {
+		return Job{}, false, err
+	}
+	defer q.unlock()
 	fp := fingerprint(spec)
 	for _, j := range q.jobs {
 		if j.Key == key {
@@ -198,17 +226,26 @@ func (q *Queue) submit(key string, spec Spec, now time.Time) (Job, bool, error) 
 	if len(q.jobs) >= maxJobs {
 		return Job{}, false, errCapacity
 	}
-	now = now.UTC()
+	now := clock().UTC()
 	j := Job{ID: len(q.jobs) + 1, Key: key, Fingerprint: fp, Spec: spec, State: "queued", Created: now, Updated: now, Available: now}
-	if err := q.save(append(cloneJobs(q.jobs), j)); err != nil {
+	if err := q.save(ctx, append(cloneJobs(q.jobs), j)); err != nil {
 		return Job{}, false, err
 	}
 	return j, false, nil
 }
-func (q *Queue) list() []Job { q.mu.Lock(); defer q.mu.Unlock(); return cloneJobs(q.jobs) }
-func (q *Queue) get(id int) (Job, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (q *Queue) listJobs(ctx context.Context) ([]Job, error) {
+	if err := q.lock(ctx); err != nil {
+		return nil, err
+	}
+	defer q.unlock()
+	return cloneJobs(q.jobs), nil
+}
+
+func (q *Queue) getJob(ctx context.Context, id int) (Job, error) {
+	if err := q.lock(ctx); err != nil {
+		return Job{}, err
+	}
+	defer q.unlock()
 	if id < 1 || id > len(q.jobs) {
 		return Job{}, errNotFound
 	}
@@ -230,10 +267,12 @@ func retry(j *Job, now time.Time, why string) {
 
 // Expired leases are retried (or dead-lettered) before claiming work. Both
 // the recovery and new claim are committed in one durable snapshot.
-func (q *Queue) claim(now time.Time) (Job, bool, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
-	now = now.UTC()
+func (q *Queue) claimWithClock(ctx context.Context, clock func() time.Time) (Job, bool, error) {
+	if err := q.lock(ctx); err != nil {
+		return Job{}, false, err
+	}
+	defer q.unlock()
+	now := clock().UTC()
 	next := cloneJobs(q.jobs)
 	changed := false
 	for i := range next {
@@ -256,7 +295,7 @@ func (q *Queue) claim(now time.Time) (Job, bool, error) {
 		changed = true
 	}
 	if changed {
-		if err := q.save(next); err != nil {
+		if err := q.save(ctx, next); err != nil {
 			return Job{}, false, err
 		}
 	}
@@ -310,30 +349,34 @@ func applyRedrive(j *Job, version int, now time.Time) error {
 }
 
 // A stale worker cannot overwrite a re-claimed, completed, or expired job.
-func (q *Queue) finish(id, version int, result int, why string, now time.Time) error {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (q *Queue) finishWithClock(ctx context.Context, id, version, result int, why string, clock func() time.Time) error {
+	if err := q.lock(ctx); err != nil {
+		return err
+	}
+	defer q.unlock()
 	if id < 1 || id > len(q.jobs) {
 		return errNotFound
 	}
 	next := cloneJobs(q.jobs)
-	if err := applyFinish(&next[id-1], version, result, why, now); err != nil {
+	if err := applyFinish(&next[id-1], version, result, why, clock()); err != nil {
 		return err
 	}
-	return q.save(next)
+	return q.save(ctx, next)
 }
-func (q *Queue) redrive(id, expectedVersion int, now time.Time) (Job, error) {
-	q.mu.Lock()
-	defer q.mu.Unlock()
+func (q *Queue) redriveWithClock(ctx context.Context, id, expectedVersion int, clock func() time.Time) (Job, error) {
+	if err := q.lock(ctx); err != nil {
+		return Job{}, err
+	}
+	defer q.unlock()
 	if id < 1 || id > len(q.jobs) {
 		return Job{}, errNotFound
 	}
 	next := cloneJobs(q.jobs)
 	j := &next[id-1]
-	if err := applyRedrive(j, expectedVersion, now); err != nil {
+	if err := applyRedrive(j, expectedVersion, clock()); err != nil {
 		return Job{}, err
 	}
-	if err := q.save(next); err != nil {
+	if err := q.save(ctx, next); err != nil {
 		return Job{}, err
 	}
 	return *j, nil
