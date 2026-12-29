@@ -7,10 +7,15 @@ retry, and redrive semantics.
 
 ## Local storage
 
-One process owns one atomic JSON snapshot. A mutex serializes mutations,
-write/sync/rename precede publishing new state, and a restart reloads
-leases. Directory sync is best effort. Do not share the file between
-replicas. No future disk-write guarantee is implied by readiness.
+One process owns one atomic JSON snapshot. A one-slot gate serializes
+access; waiters can leave on context cancellation or deadline. The local
+clock is sampled under the gate for lease, retry and redrive decisions.
+Write/sync/rename precede publishing new state; a restart reloads leases.
+Cancellation is checked before saving and just before rename. In-flight
+filesystem calls are not interruptible; a canceled request can race a
+commit, so preserve idempotency when retrying. Directory sync is best
+effort. Do not share the file between replicas. Readiness tests access to
+the loaded snapshot within its deadline, not future disk-write success.
 
 ## Shared storage
 

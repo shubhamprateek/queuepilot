@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,6 +18,30 @@ func newQueue(t *testing.T) *Queue {
 		t.Fatal(err)
 	}
 	return q
+}
+
+// These helpers make the original state-transition tests deterministic while
+// exercising the same gated paths as the HTTP service and worker.
+func fixedClock(now time.Time) func() time.Time { return func() time.Time { return now } }
+
+func (q *Queue) submit(key string, spec Spec, now time.Time) (Job, bool, error) {
+	return q.submitWithClock(context.Background(), key, spec, fixedClock(now))
+}
+func (q *Queue) claim(now time.Time) (Job, bool, error) {
+	return q.claimWithClock(context.Background(), fixedClock(now))
+}
+func (q *Queue) finish(id, version, result int, why string, now time.Time) error {
+	return q.finishWithClock(context.Background(), id, version, result, why, fixedClock(now))
+}
+func (q *Queue) redrive(id, version int, now time.Time) (Job, error) {
+	return q.redriveWithClock(context.Background(), id, version, fixedClock(now))
+}
+func (q *Queue) list() []Job {
+	jobs, _ := q.listJobs(context.Background())
+	return jobs
+}
+func (q *Queue) get(id int) (Job, error) {
+	return q.getJob(context.Background(), id)
 }
 
 var start = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
