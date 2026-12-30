@@ -104,6 +104,7 @@ Run one container in local-file mode (or independent containers using the shared
 go test -race ./...
 go vet ./...
 go build .
+node --test web/*.test.cjs
 ```
 
 Integration testing is opt-in. Create a fresh, empty, disposable local
@@ -116,3 +117,28 @@ idempotent submits and claims, late completion fencing after actual lease
 expiry, expired lease recovery, cancellation, skip-locked concurrency,
 bounded retries, competing redrives, global capacity and replacement
 replica reads. The database is still a single dependency, not proven HA.
+
+
+## Backlog and lease diagnostics
+
+The existing `GET /api/jobs` response (authenticated when configured) includes an additive
+`diagnostics` object, derived from the very same bounded committed job list
+as the existing `jobs` array. No extra database query, payload inspection,
+storage change or worker action is performed. The dashboard shows:
+
+- queued jobs that have already attempted work in the current run
+  (`queued_retries`); a redrive resets the attempt count;
+- earliest first-submission time among queued jobs (`oldest_queued_created`);
+- earliest recorded claim eligibility among queued jobs (`earliest_available`);
+- earliest current running claim (`oldest_running_claim`) and recorded
+  lease expiry (`earliest_lease_expiry`).
+
+Timestamp extrema are UTC and null for empty or incomplete samples. Queued
+creation time is not continuous waiting time: jobs can run, retry and be
+redriven. A recorded eligibility or lease deadline can already be in the past.
+The server and dashboard deliberately do not label jobs ready/expired or
+calculate live ages using a potentially skewed receiver/browser clock.
+Diagnostics describe the complete last loaded snapshot independently of filters.
+They are not an alert, worker liveness check, latency guarantee, or historical
+throughput metric. Failed refreshes continue to show the last loaded snapshot
+with an explicit stale-data message.

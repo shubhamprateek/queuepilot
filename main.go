@@ -256,7 +256,7 @@ func (a app) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				storageError(w, "queue unavailable")
 				return
 			}
-			jsonReply(w, 200, map[string]any{"jobs": jobs, "capacity": maxJobs, "max_attempts": maxAttempts, "max_redrives": maxRedrives})
+			jsonReply(w, 200, map[string]any{"jobs": jobs, "capacity": maxJobs, "max_attempts": maxAttempts, "max_redrives": maxRedrives, "diagnostics": summarizeQueue(jobs)})
 		case "POST":
 			var spec Spec
 			if !decode(w, r, &spec) {
