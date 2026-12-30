@@ -15,8 +15,11 @@
 <section aria-labelledby="queue-title"><div class="group"><h2 id="queue-title">Queue</h2><button id="refresh" type="button" class="secondary">Refresh</button></div>
 <p class="muted">Three attempts per run, short retry backoff and durable worker leases. Refreshing never changes jobs.</p>
 <ul id="counts" class="counts" aria-label="Queue totals"></ul>
+<div class="diagnostics" aria-labelledby="diagnostics-title"><h3 id="diagnostics-title">Backlog &amp; leases</h3>
+<p class="muted">Based on the complete last loaded queue, not the job filter. Times are recorded timestamps, not a live readiness or expiry verdict.</p>
+<dl id="diagnostics-values"></dl></div>
 <label for="filter">Filter status</label><select id="filter"><option value="">All jobs</option><option value="queued">Queued / waiting for retry</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="dead_letter">Dead letter</option></select>
 <label class="toggle"><input type="checkbox" id="auto" checked> Refresh automatically</label>
 <p id="queue-state" role="status"></p><p id="redrive-state" role="status"></p><div id="jobs"></div></section>
-<footer><p>Single-process queue, at-least-once execution, no outbound tasks. Retries are intentional. A dead-letter job can be redriven explicitly, up to three times.</p></footer>
+<footer><p>Local file mode uses one process; shared PostgreSQL mode coordinates workers on one primary. At-least-once execution, no outbound tasks. Retries are intentional. A dead-letter job can be redriven explicitly, up to three times.</p></footer>
 </main></body></html>

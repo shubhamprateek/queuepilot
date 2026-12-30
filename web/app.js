@@ -3,6 +3,7 @@ const byId=id=>document.getElementById(id);
 const key=byId("key"), kind=byId("kind"), input=byId("input"), failures=byId("fail-attempts");
 const form=byId("job-form"), submit=byId("submit"), submitState=byId("submit-state");
 const queueState=byId("queue-state"), redriveState=byId("redrive-state"), jobs=byId("jobs"), counts=byId("counts"), filter=byId("filter");
+const diagnosticsValues=byId("diagnostics-values");
 const names={queued:"Queued",running:"Running",succeeded:"Succeeded",dead_letter:"Dead letter"};
 const expanded=new Set();
 let snapshot=null, snapshotText="", refreshFailed=false, refreshing=false, refreshAgain=false, sending=false, redriving=false;
@@ -25,6 +26,41 @@ function element(tag,text,css){
 function stamp(value){
  const d=new Date(value);return Number.isFinite(d.getTime())&&d.getUTCFullYear()>1?d.toLocaleString():"—";
 }
+// Diagnostics use the immutable server snapshot. Avoid computing ages from
+// browser or receiver clocks, which can disagree with the shared database.
+function diagnosticStamp(value,count){
+ if(!count)return "No jobs";
+ return value===null?"Unavailable":stamp(value);
+}
+function renderDiagnostics(data){
+ diagnosticsValues.replaceChildren();
+ if(data.diagnostics===undefined){
+  diagnosticsValues.append(element("dt","Diagnostics"),element("dd","Unavailable on this server version."));
+  return;
+ }
+ const d=data.diagnostics;
+ for(const [label,value] of [
+  ["Queued retries (attempted in this run)",String(d.queued_retries)],
+  ["Oldest queued job first submitted",diagnosticStamp(d.oldest_queued_created,d.queued)],
+  ["Earliest recorded eligibility",diagnosticStamp(d.earliest_available,d.queued)],
+  ["Oldest recorded running claim",diagnosticStamp(d.oldest_running_claim,d.running)],
+  ["Earliest recorded lease expiry",diagnosticStamp(d.earliest_lease_expiry,d.running)]
+ ]){
+  diagnosticsValues.append(element("dt",label),element("dd",value));
+ }
+}
+function validDiagnostics(data){
+ if(data.diagnostics===undefined)return true; // older servers remain usable
+ const d=data.diagnostics;
+ if(!d||typeof d!=="object"||Array.isArray(d))return false;
+ const queued=data.jobs.filter(j=>j.state==="queued"),running=data.jobs.filter(j=>j.state==="running");
+ if(d.queued!==queued.length||d.running!==running.length||
+    d.queued_retries!==queued.filter(j=>j.attempts>0).length)return false;
+ return [
+  [d.oldest_queued_created,queued.length],[d.earliest_available,queued.length],
+  [d.oldest_running_claim,running.length],[d.earliest_lease_expiry,running.length]
+ ].every(([value,count])=>value===null||(count>0&&typeof value==="string"&&stamp(value)!=="—"));
+}
 function render(){
  if(!snapshot)return;
  const focus=document.activeElement;
@@ -37,6 +73,7 @@ function render(){
  for(const j of snapshot.jobs)grouped[j.state]++;
  for(const [state,total] of Object.entries(grouped))counts.append(element("li",names[state]+": "+total));
  counts.append(element("li",snapshot.jobs.length+" / "+snapshot.capacity+" retained"));
+ renderDiagnostics(snapshot);
  jobs.replaceChildren();
  const shown=snapshot.jobs.filter(j=>!filter.value||j.state===filter.value).slice().reverse();
  if(!shown.length)jobs.append(element("p",snapshot.jobs.length?"No matching jobs.":"No jobs yet."));
@@ -85,7 +122,7 @@ async function refresh(force=false){
  refreshing=true;
  try {
   const data=await readJSON(await fetch("/api/jobs",{cache:"no-store"}));
-  if(!validSnapshot(data))throw Error("Invalid queue response");
+  if(!validSnapshot(data)||!validDiagnostics(data))throw Error("Invalid queue response");
   const serialized=JSON.stringify(data);
   if(serialized!==snapshotText){
    snapshot=data;snapshotText=serialized;render();
