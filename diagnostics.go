@@ -7,36 +7,43 @@ import "time"
 // never compare stored timestamps to a receiver/browser clock (which may
 // differ from the shared primary). Empty or incomplete extrema are null.
 type queueDiagnostics struct {
-	Queued              int        `json:"queued"`
-	QueuedRetries       int        `json:"queued_retries"`
-	Running             int        `json:"running"`
-	OldestQueuedCreated *time.Time `json:"oldest_queued_created"`
-	EarliestAvailable   *time.Time `json:"earliest_available"`
-	OldestRunningClaim  *time.Time `json:"oldest_running_claim"`
-	EarliestLeaseExpiry *time.Time `json:"earliest_lease_expiry"`
+	Queued                 int        `json:"queued"`
+	QueuedRetries          int        `json:"queued_retries"`
+	Running                int        `json:"running"`
+	OldestQueuedCreated    *time.Time `json:"oldest_queued_created"`
+	EarliestAvailable      *time.Time `json:"earliest_available"`
+	OldestRunningClaim     *time.Time `json:"oldest_running_claim"`
+	EarliestLeaseExpiry    *time.Time `json:"earliest_lease_expiry"`
+	OldestQueuedJobID      *int       `json:"oldest_queued_job_id"`
+	EarliestAvailableJobID *int       `json:"earliest_available_job_id"`
+	OldestRunningJobID     *int       `json:"oldest_running_job_id"`
+	EarliestLeaseJobID     *int       `json:"earliest_lease_job_id"`
 }
 
 type earliestTime struct {
 	value   time.Time
+	jobID   int
 	missing bool
 }
 
-func (e *earliestTime) observe(t time.Time) {
-	if t.IsZero() {
+func (e *earliestTime) observe(t time.Time, jobID int) {
+	if t.IsZero() || jobID <= 0 {
 		e.missing = true
 		return
 	}
-	if e.value.IsZero() || t.Before(e.value) {
-		e.value = t
+	// Compare full timestamps on the server, before JavaScript can round
+	// submillisecond precision. Break exact ties with the smallest ID.
+	if e.value.IsZero() || t.Before(e.value) || (t.Equal(e.value) && jobID < e.jobID) {
+		e.value, e.jobID = t, jobID
 	}
 }
 
-func (e earliestTime) result() *time.Time {
+func (e earliestTime) result() (*time.Time, *int) {
 	if e.missing || e.value.IsZero() {
-		return nil
+		return nil, nil
 	}
-	t := e.value.UTC()
-	return &t
+	t, id := e.value.UTC(), e.jobID
+	return &t, &id
 }
 
 func summarizeQueue(jobs []Job) queueDiagnostics {
@@ -49,17 +56,17 @@ func summarizeQueue(jobs []Job) queueDiagnostics {
 			if j.Attempts > 0 {
 				out.QueuedRetries++
 			}
-			created.observe(j.Created)
-			available.observe(j.Available)
+			created.observe(j.Created, j.ID)
+			available.observe(j.Available, j.ID)
 		case "running":
 			out.Running++
-			claimed.observe(j.Updated) // markClaimed stamps the current lease acquisition
-			expiry.observe(j.LeaseUntil)
+			claimed.observe(j.Updated, j.ID) // markClaimed stamps the current lease acquisition
+			expiry.observe(j.LeaseUntil, j.ID)
 		}
 	}
-	out.OldestQueuedCreated = created.result()
-	out.EarliestAvailable = available.result()
-	out.OldestRunningClaim = claimed.result()
-	out.EarliestLeaseExpiry = expiry.result()
+	out.OldestQueuedCreated, out.OldestQueuedJobID = created.result()
+	out.EarliestAvailable, out.EarliestAvailableJobID = available.result()
+	out.OldestRunningClaim, out.OldestRunningJobID = claimed.result()
+	out.EarliestLeaseExpiry, out.EarliestLeaseJobID = expiry.result()
 	return out
 }

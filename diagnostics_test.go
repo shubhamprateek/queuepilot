@@ -12,10 +12,10 @@ import (
 func TestQueueDiagnosticsSnapshot(t *testing.T) {
 	now := time.Date(2026, 12, 30, 0, 0, 0, 123456789, time.UTC)
 	jobs := []Job{
-		{State: "queued", Created: now.Add(-time.Hour), Available: now.Add(5 * time.Second), Attempts: 2},
-		{State: "queued", Created: now.Add(-time.Minute), Available: now.Add(-time.Second), Redrives: 1},
-		{State: "running", Updated: now.Add(-time.Second), LeaseUntil: now.Add(4 * time.Second)},
-		{State: "running", Updated: now.Add(-2 * time.Second), LeaseUntil: now.Add(3 * time.Second)},
+		{ID: 1, State: "queued", Created: now.Add(-time.Hour), Available: now.Add(5 * time.Second), Attempts: 2},
+		{ID: 2, State: "queued", Created: now.Add(-time.Minute), Available: now.Add(-time.Second), Redrives: 1},
+		{ID: 3, State: "running", Updated: now.Add(-time.Second), LeaseUntil: now.Add(4 * time.Second)},
+		{ID: 4, State: "running", Updated: now.Add(-2 * time.Second), LeaseUntil: now.Add(3 * time.Second)},
 		{State: "succeeded", Created: now.Add(-24 * time.Hour), Available: now.Add(-24 * time.Hour)},
 		{State: "dead_letter", Updated: now.Add(-24 * time.Hour)},
 	}
@@ -38,9 +38,9 @@ func TestQueueDiagnosticsSnapshot(t *testing.T) {
 		}
 	}
 	// Out-of-order input and missing timestamps cannot manufacture extrema.
-	jobs = append(jobs, Job{State: "queued", Available: now})
+	jobs = append(jobs, Job{ID: 7, State: "queued", Available: now})
 	missing := summarizeQueue(jobs)
-	if missing.OldestQueuedCreated != nil || missing.EarliestAvailable == nil {
+	if missing.OldestQueuedCreated != nil || missing.OldestQueuedJobID != nil || missing.EarliestAvailable == nil || missing.EarliestAvailableJobID == nil {
 		t.Fatal("missing creation time did not suppress only that extremum")
 	}
 	empty := summarizeQueue(nil)
@@ -67,7 +67,7 @@ func TestDiagnosticsAPIConsistentAndReadOnly(t *testing.T) {
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Jobs) != 1 {
 		t.Fatalf("list response: %d", w.Code)
 	}
-	if response.Diagnostics.Queued != 1 || response.Diagnostics.Running != 0 || response.Diagnostics.OldestQueuedCreated == nil || !response.Diagnostics.OldestQueuedCreated.Equal(response.Jobs[0].Created) || response.Diagnostics.EarliestAvailable == nil || !response.Diagnostics.EarliestAvailable.Equal(response.Jobs[0].Available) {
+	if response.Diagnostics.OldestQueuedJobID == nil || *response.Diagnostics.OldestQueuedJobID != response.Jobs[0].ID || response.Diagnostics.EarliestAvailableJobID == nil || *response.Diagnostics.EarliestAvailableJobID != response.Jobs[0].ID || response.Diagnostics.Queued != 1 || response.Diagnostics.Running != 0 || response.Diagnostics.OldestQueuedCreated == nil || !response.Diagnostics.OldestQueuedCreated.Equal(response.Jobs[0].Created) || response.Diagnostics.EarliestAvailable == nil || !response.Diagnostics.EarliestAvailable.Equal(response.Jobs[0].Available) {
 		t.Fatalf("mismatched diagnostics: %+v", response.Diagnostics)
 	}
 	encoded, err := json.Marshal(response.Diagnostics)
@@ -76,5 +76,34 @@ func TestDiagnosticsAPIConsistentAndReadOnly(t *testing.T) {
 	}
 	if jobs := q.list(); len(jobs) != 1 || jobs[0].State != "queued" || jobs[0].Attempts != 0 {
 		t.Fatal("read-only diagnostics modified queue")
+	}
+}
+
+func TestDiagnosticJobReferencesUseExactTimeAndStableTies(t *testing.T) {
+	t0 := time.Date(2026, 12, 30, 0, 0, 0, 123456789, time.UTC)
+	jobs := []Job{
+		{ID: 8, State: "queued", Created: t0, Available: t0},
+		{ID: 1, State: "queued", Created: t0.Add(time.Nanosecond), Available: t0.Add(-time.Nanosecond)},
+		{ID: 2, State: "queued", Created: t0.In(time.FixedZone("other", 19800)), Available: t0},
+		{ID: 9, State: "running", Updated: t0, LeaseUntil: t0.Add(time.Second)},
+		{ID: 3, State: "running", Updated: t0, LeaseUntil: t0.Add(time.Second + time.Nanosecond)},
+		{ID: 4, State: "succeeded", Created: t0.Add(-time.Hour), Available: t0.Add(-time.Hour)},
+	}
+	for _, list := range [][]Job{jobs, {jobs[5], jobs[4], jobs[3], jobs[2], jobs[1], jobs[0]}} {
+		got := summarizeQueue(list)
+		for _, check := range []struct {
+			id   *int
+			want int
+		}{
+			{got.OldestQueuedJobID, 2}, {got.EarliestAvailableJobID, 1}, {got.OldestRunningJobID, 3}, {got.EarliestLeaseJobID, 9},
+		} {
+			if check.id == nil || *check.id != check.want {
+				t.Fatalf("unexpected diagnostic reference %+v, expected %d", got, check.want)
+			}
+		}
+	}
+	got := summarizeQueue(append(jobs, Job{ID: 10, State: "running", Updated: t0}))
+	if got.EarliestLeaseExpiry != nil || got.EarliestLeaseJobID != nil || got.OldestRunningJobID == nil {
+		t.Fatal("incomplete lease evidence must suppress only lease reference")
 	}
 }

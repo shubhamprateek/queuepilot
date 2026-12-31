@@ -133,7 +133,13 @@ storage change or worker action is performed. The dashboard shows:
 - earliest current running claim (`oldest_running_claim`) and recorded
   lease expiry (`earliest_lease_expiry`).
 
-Timestamp extrema are UTC and null for empty or incomplete samples. Queued
+Each recorded timestamp includes an additive corresponding job ID
+(`oldest_queued_job_id`, `earliest_available_job_id`, `oldest_running_job_id`,
+`earliest_lease_job_id`). Exact ties select the smallest job ID; the server
+compares full timestamp precision. The dashboard can jump to that job without an
+extra request, or filter to queued retries in this run. Older responses without
+references still display their timestamps. IDs and extrema are both null for
+empty or incomplete samples. Queued
 creation time is not continuous waiting time: jobs can run, retry and be
 redriven. A recorded eligibility or lease deadline can already be in the past.
 The server and dashboard deliberately do not label jobs ready/expired or

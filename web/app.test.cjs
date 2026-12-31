@@ -11,6 +11,7 @@ test("queue diagnostics render from the full last valid snapshot and stay indepe
   replaceChildren(){this.children=[]}
   querySelectorAll(){return []}
   focus(){}
+  setAttribute(){}
  }
  const elements=new Map();
  function get(id){if(!elements.has(id))elements.set(id,new Element());return elements.get(id)}
@@ -53,4 +54,78 @@ test("queue diagnostics render from the full last valid snapshot and stay indepe
  response=legacy;
  await get("refresh").onclick();
  assert.match(values()[1],/Unavailable on this server version/);
+});
+
+test("diagnostic links inspect exact snapshot jobs and queued retries without requests",async()=>{
+ const elements=new Map();
+ let focused;
+ class Element{
+  constructor(tag){this.tag=tag;this.value="";this.textContent="";this.children=[];this.dataset={};this.attrs={};}
+  append(...children){this.children.push(...children)}
+  replaceChildren(){this.children=[]}
+  setAttribute(k,v){this.attrs[k]=v}
+  focus(){focused=this}
+  querySelectorAll(selector){
+   const matches=n=>selector.split(",").some(part=>{
+    const [tag,attr]=part.split("[data-");return n.tag===tag&&Object.hasOwn(n.dataset,attr.slice(0,-1));
+   });
+   const results=[];
+   function visit(n){if(matches(n))results.push(n);for(const c of n.children)visit(c)}
+   for(const n of this.children)visit(n);
+   return results;
+  }
+ }
+ const get=id=>{if(!elements.has(id))elements.set(id,new Element(id));return elements.get(id)};
+ const t="2026-12-30T02:00:00.123456789Z",near="2026-12-30T02:00:00.123456790Z";
+ const job=(id,state,attempts,created=t)=>({id,state,attempts,total_attempts:attempts,redrives:0,version:attempts,
+  idempotency_key:"demo-"+id,spec:{kind:"word_count",input:"synthetic"},created,updated:t,available:t,lease_until:t});
+ const d={queued:2,running:1,queued_retries:1,oldest_queued_created:t,earliest_available:t,oldest_running_claim:t,earliest_lease_expiry:t,
+  oldest_queued_job_id:2,earliest_available_job_id:1,oldest_running_job_id:3,earliest_lease_job_id:3};
+ const list=[job(1,"queued",0,near),job(2,"queued",1,"2026-12-30T07:30:00.123456789+05:30"),job(3,"running",1)];
+ const filled={jobs:list,capacity:200,max_attempts:3,max_redrives:3,diagnostics:d};
+ let response=filled,calls=0;
+ const env={document:{getElementById:get,createElement:tag=>new Element(tag),get activeElement(){return focused}},crypto:{getRandomValues:v=>v},
+  fetch:async()=>{calls++;return {ok:true,json:async()=>response}},TextEncoder,setInterval:()=>{}};
+ await vm.runInNewContext(readFileSync("web/app.js","utf8"),env);
+ const diagnostics=get("diagnostics-values"),buttons=()=>diagnostics.querySelectorAll("button[data-diagnostic]");
+ assert.equal(buttons().length,5);
+ // Existing filter hides the target. Clicking a reference clears the filter,
+ // focuses only the exact job card, and never fetches/redrives anything.
+ get("filter").value="dead_letter";get("filter").onchange();
+ const oldest=buttons().find(b=>b.dataset.diagnostic==="oldest_queued_job_id");
+ assert.equal(oldest.textContent,"View job #2");
+ assert.equal(oldest.attrs["aria-controls"],"jobs");
+ oldest.focus();oldest.onclick();
+ assert.equal(get("filter").value,"");
+ assert.equal(focused.dataset.job,"2:card");
+ assert.equal(focused.tabIndex,-1);
+ assert.equal(calls,1);
+ buttons().find(b=>b.dataset.diagnostic==="retries").onclick();
+ assert.equal(get("filter").value,"queued_retry");
+ assert.equal(get("jobs").querySelectorAll("article[data-job]").length,1);
+ assert.equal(get("jobs").querySelectorAll("article[data-job]")[0].dataset.job,"2:card");
+ assert.equal(focused,get("filter"));
+ assert.equal(calls,1);
+ // A submillisecond mismatch cannot point a valid-looking link at another
+ // job (even though Date.parse rounds these timestamps to the same value).
+ response={...filled,diagnostics:{...d,oldest_queued_job_id:1}};
+ await get("refresh").onclick();
+ assert.match(get("queue-state").textContent,/Unable to refresh/);
+ assert.equal(buttons().find(b=>b.dataset.diagnostic==="oldest_queued_job_id").textContent,"View job #2");
+ response={...filled,diagnostics:{...d,earliest_lease_job_id:2}};
+ await get("refresh").onclick();
+ assert.match(get("queue-state").textContent,/Unable to refresh/);
+ // Reference focus remains on the metric if a new coherent snapshot arrives.
+ buttons().find(b=>b.dataset.diagnostic==="earliest_available_job_id").focus();
+ response={...filled,diagnostics:{...d,earliest_available_job_id:2}};
+ await get("refresh").onclick();
+ assert.equal(focused.dataset.diagnostic,"earliest_available_job_id");
+ assert.equal(focused.textContent,"View job #2");
+ response={...filled,diagnostics:{...d,earliest_available:null,earliest_available_job_id:1}};
+ await get("refresh").onclick();
+ assert.match(get("queue-state").textContent,/Unable to refresh/);
+ response={...filled,diagnostics:{...d,earliest_available:null,earliest_available_job_id:null}};
+ await get("refresh").onclick();
+ assert.equal(focused,get("filter"),"removed reference preserves a sensible focus target");
+ assert.ok(!buttons().some(b=>b.dataset.diagnostic==="earliest_available_job_id"));
 });
