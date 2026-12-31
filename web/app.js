@@ -39,6 +39,13 @@ const diagnosticFields=[
  ["Oldest recorded running claim","oldest_running_claim","oldest_running_job_id","running","updated"],
  ["Earliest recorded lease expiry","earliest_lease_expiry","earliest_lease_job_id","running","lease_until"]
 ];
+// Each category is a predicate on the loaded snapshot, not a prediction.
+const budgetFields=[
+ ["Queued · one attempt left","queued_final_attempt",(j,d)=>j.state==="queued"&&j.attempts===d.max_attempts-1],
+ ["Running final attempt","running_final_attempt",(j,d)=>j.state==="running"&&j.attempts===d.max_attempts],
+ ["Dead letters with redrive budget","dead_letter_redrivable",(j,d)=>j.state==="dead_letter"&&j.redrives<d.max_redrives],
+ ["Dead letters with no redrives left","dead_letter_exhausted",(j,d)=>j.state==="dead_letter"&&j.redrives>=d.max_redrives]
+];
 function diagnosticButton(label,key,action){
  const button=element("button",label,"secondary diagnostic-link");
  button.type="button";button.dataset.diagnostic=key;
@@ -72,6 +79,20 @@ function renderDiagnostics(data){
   if(d[idKey]!=null)value.append(diagnosticButton("View job #"+d[idKey],idKey,()=>viewJob(d[idKey])));
   diagnosticsValues.append(element("dt",label),value);
  }
+ if(d.attempt_budget!==undefined){
+  for(const [label,budgetKey] of budgetFields){
+   const count=d.attempt_budget[budgetKey];
+   const value=element("dd",String(count));
+   if(count>0){
+    const button=diagnosticButton("Show jobs",budgetKey,()=>{
+     filter.value=budgetKey;render({restoreFocus:false});filter.focus();
+    });
+    button.setAttribute("aria-label","Show jobs: "+label);
+    value.append(button);
+   }
+   diagnosticsValues.append(element("dt",label),value);
+  }
+ }
 }
 function sameRecordedTime(a,b){
  // Date.parse compares the instant only through milliseconds. Retain
@@ -87,6 +108,11 @@ function validDiagnostics(data){
  const queued=data.jobs.filter(j=>j.state==="queued"),running=data.jobs.filter(j=>j.state==="running");
  if(d.queued!==queued.length||d.running!==running.length||
     d.queued_retries!==queued.filter(j=>j.attempts>0).length)return false;
+ if(d.attempt_budget!==undefined){
+  const b=d.attempt_budget;
+  if(!b||typeof b!=="object"||Array.isArray(b)||data.max_attempts<1||data.max_redrives<0)return false;
+  if(!budgetFields.every(([,key,matches])=>b[key]===data.jobs.filter(j=>matches(j,data)).length))return false;
+ }
  const hasReferences=diagnosticFields.some(([, , idKey])=>Object.hasOwn(d,idKey));
  for(const [,timeKey,idKey,state,jobTime] of diagnosticFields){
   const group=state==="queued"?queued:running,value=d[timeKey];
@@ -114,7 +140,9 @@ function render({restoreFocus=true}={}){
  counts.append(element("li",snapshot.jobs.length+" / "+snapshot.capacity+" retained"));
  renderDiagnostics(snapshot);
  jobs.replaceChildren();
- const shown=snapshot.jobs.filter(j=>filter.value==="queued_retry"?j.state==="queued"&&j.attempts>0:!filter.value||j.state===filter.value).slice().reverse();
+ const budgetFilter=budgetFields.find(([,key])=>key===filter.value);
+ const shown=snapshot.jobs.filter(j=>budgetFilter?budgetFilter[2](j,snapshot):
+  filter.value==="queued_retry"?j.state==="queued"&&j.attempts>0:!filter.value||j.state===filter.value).slice().reverse();
  if(!shown.length)jobs.append(element("p",snapshot.jobs.length?"No matching jobs.":"No jobs yet."));
  for(const job of shown){
   const card=element("article","");

@@ -67,6 +67,9 @@ func TestDiagnosticsAPIConsistentAndReadOnly(t *testing.T) {
 	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Jobs) != 1 {
 		t.Fatalf("list response: %d", w.Code)
 	}
+	if response.Diagnostics.AttemptBudget != (attemptBudget{}) {
+		t.Fatal("fresh job unexpectedly consumed attempt budget")
+	}
 	if response.Diagnostics.OldestQueuedJobID == nil || *response.Diagnostics.OldestQueuedJobID != response.Jobs[0].ID || response.Diagnostics.EarliestAvailableJobID == nil || *response.Diagnostics.EarliestAvailableJobID != response.Jobs[0].ID || response.Diagnostics.Queued != 1 || response.Diagnostics.Running != 0 || response.Diagnostics.OldestQueuedCreated == nil || !response.Diagnostics.OldestQueuedCreated.Equal(response.Jobs[0].Created) || response.Diagnostics.EarliestAvailable == nil || !response.Diagnostics.EarliestAvailable.Equal(response.Jobs[0].Available) {
 		t.Fatalf("mismatched diagnostics: %+v", response.Diagnostics)
 	}
@@ -105,5 +108,75 @@ func TestDiagnosticJobReferencesUseExactTimeAndStableTies(t *testing.T) {
 	got := summarizeQueue(append(jobs, Job{ID: 10, State: "running", Updated: t0}))
 	if got.EarliestLeaseExpiry != nil || got.EarliestLeaseJobID != nil || got.OldestRunningJobID == nil {
 		t.Fatal("incomplete lease evidence must suppress only lease reference")
+	}
+}
+
+func TestAttemptBudgetThroughRedriveLifecycle(t *testing.T) {
+	q := newQueue(t)
+	if _, _, err := q.submit("demo-failure", Spec{Kind: "word_count", Input: "synthetic", FailAttempts: maxAttempts}, start); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want attemptBudget) {
+		t.Helper()
+		if got := summarizeQueue(q.list()).AttemptBudget; got != want {
+			t.Fatalf("budget got %+v want %+v", got, want)
+		}
+	}
+	now := start
+	for run := 0; run <= maxRedrives; run++ {
+		check(attemptBudget{})
+		for attempt := 1; attempt <= maxAttempts; attempt++ {
+			job, ok, err := q.claim(now)
+			if err != nil || !ok {
+				t.Fatalf("claim: %v, %v", ok, err)
+			}
+			if attempt == maxAttempts {
+				check(attemptBudget{RunningFinalAttempt: 1})
+			} else {
+				check(attemptBudget{})
+			}
+			_, why := execute(job)
+			if err := q.finish(job.ID, job.Version, 0, why, now); err != nil {
+				t.Fatal(err)
+			}
+			if attempt < maxAttempts {
+				if attempt == maxAttempts-1 {
+					check(attemptBudget{QueuedFinalAttempt: 1})
+				} else {
+					check(attemptBudget{})
+				}
+				now = now.Add(delay(attempt))
+			}
+		}
+		dead, err := q.get(1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if run == maxRedrives {
+			check(attemptBudget{DeadLetterExhausted: 1})
+			break
+		}
+		check(attemptBudget{DeadLetterRedrivable: 1})
+		if _, err = q.redrive(dead.ID, dead.Version, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestAttemptBudgetMixedSnapshot(t *testing.T) {
+	jobs := []Job{
+		{State: "queued", Attempts: maxAttempts - 1, Redrives: 2},
+		{State: "queued", Attempts: 0, TotalAttempts: 3, Redrives: 1},
+		{State: "running", Attempts: maxAttempts},
+		{State: "running", Attempts: 1},
+		{State: "dead_letter", Redrives: maxRedrives - 1},
+		{State: "dead_letter", Redrives: maxRedrives},
+		{State: "succeeded", Attempts: maxAttempts, Redrives: maxRedrives},
+	}
+	if got := summarizeQueue(jobs).AttemptBudget; got != (attemptBudget{QueuedFinalAttempt: 1, RunningFinalAttempt: 1, DeadLetterRedrivable: 1, DeadLetterExhausted: 1}) {
+		t.Fatalf("mixed budget: %+v", got)
+	}
+	if got := summarizeQueue(nil).AttemptBudget; got != (attemptBudget{}) {
+		t.Fatalf("empty budget: %+v", got)
 	}
 }

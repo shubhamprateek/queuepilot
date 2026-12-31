@@ -16,9 +16,9 @@
 <p class="muted">Three attempts per run, short retry backoff and durable worker leases. Refreshing never changes jobs.</p>
 <ul id="counts" class="counts" aria-label="Queue totals"></ul>
 <div class="diagnostics" aria-labelledby="diagnostics-title"><h3 id="diagnostics-title">Backlog &amp; leases</h3>
-<p class="muted">Based on the complete last loaded queue, not the job filter. Times are recorded timestamps, not a live readiness or expiry verdict. Choose a reference to inspect its job in the loaded list.</p>
+<p class="muted">Based on the complete last loaded queue, not the job filter. Times are recorded timestamps, not a live readiness or expiry verdict. Choose a reference or attempt-budget count to inspect matching jobs in the loaded list. Attempt counts describe this run; a redrive starts a fresh attempt budget.</p>
 <dl id="diagnostics-values"></dl></div>
-<label for="filter">Filter status</label><select id="filter"><option value="">All jobs</option><option value="queued">Queued / waiting for retry</option><option value="queued_retry">Queued retries in this run</option><option value="running">Running</option><option value="succeeded">Succeeded</option><option value="dead_letter">Dead letter</option></select>
+<label for="filter">Filter status</label><select id="filter"><option value="">All jobs</option><option value="queued">Queued / waiting for retry</option><option value="queued_retry">Queued retries in this run</option><option value="queued_final_attempt">Queued, one attempt left</option><option value="running">Running</option><option value="running_final_attempt">Running final attempt</option><option value="succeeded">Succeeded</option><option value="dead_letter">Dead letter</option><option value="dead_letter_redrivable">Dead letter with redrive budget</option><option value="dead_letter_exhausted">Dead letter, no redrives left</option></select>
 <label class="toggle"><input type="checkbox" id="auto" checked> Refresh automatically</label>
 <p id="queue-state" role="status"></p><p id="redrive-state" role="status"></p><div id="jobs"></div></section>
 <footer><p>Local file mode uses one process; shared PostgreSQL mode coordinates workers on one primary. At-least-once execution, no outbound tasks. Retries are intentional. A dead-letter job can be redriven explicitly, up to three times.</p></footer>
