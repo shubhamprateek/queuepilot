@@ -148,3 +148,16 @@ Diagnostics describe the complete last loaded snapshot independently of filters.
 They are not an alert, worker liveness check, latency guarantee, or historical
 throughput metric. Failed refreshes continue to show the last loaded snapshot
 with an explicit stale-data message.
+
+The additive `diagnostics.attempt_budget` object counts queued jobs with one
+attempt left in the current run (`queued_final_attempt`), running jobs on
+their final attempt (`running_final_attempt`), and dead letters with or
+without remaining redrive budget (`dead_letter_redrivable` and
+`dead_letter_exhausted`). The dead-letter counts partition retained dead
+letters; succeeded jobs do not contribute. A queued job that has been
+redriven starts with the full per-run attempt budget regardless of cumulative
+attempts. Click a nonzero count to filter the loaded jobs without making
+another request. Counts are from the same committed snapshot: they do not
+predict success, indicate whether a lease is still valid, or guarantee a
+redrive will succeed (the server still validates its version and current
+state). Older servers without this object retain the existing diagnostics.

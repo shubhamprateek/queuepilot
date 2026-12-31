@@ -7,17 +7,27 @@ import "time"
 // never compare stored timestamps to a receiver/browser clock (which may
 // differ from the shared primary). Empty or incomplete extrema are null.
 type queueDiagnostics struct {
-	Queued                 int        `json:"queued"`
-	QueuedRetries          int        `json:"queued_retries"`
-	Running                int        `json:"running"`
-	OldestQueuedCreated    *time.Time `json:"oldest_queued_created"`
-	EarliestAvailable      *time.Time `json:"earliest_available"`
-	OldestRunningClaim     *time.Time `json:"oldest_running_claim"`
-	EarliestLeaseExpiry    *time.Time `json:"earliest_lease_expiry"`
-	OldestQueuedJobID      *int       `json:"oldest_queued_job_id"`
-	EarliestAvailableJobID *int       `json:"earliest_available_job_id"`
-	OldestRunningJobID     *int       `json:"oldest_running_job_id"`
-	EarliestLeaseJobID     *int       `json:"earliest_lease_job_id"`
+	Queued                 int           `json:"queued"`
+	QueuedRetries          int           `json:"queued_retries"`
+	Running                int           `json:"running"`
+	OldestQueuedCreated    *time.Time    `json:"oldest_queued_created"`
+	EarliestAvailable      *time.Time    `json:"earliest_available"`
+	OldestRunningClaim     *time.Time    `json:"oldest_running_claim"`
+	EarliestLeaseExpiry    *time.Time    `json:"earliest_lease_expiry"`
+	OldestQueuedJobID      *int          `json:"oldest_queued_job_id"`
+	EarliestAvailableJobID *int          `json:"earliest_available_job_id"`
+	OldestRunningJobID     *int          `json:"oldest_running_job_id"`
+	EarliestLeaseJobID     *int          `json:"earliest_lease_job_id"`
+	AttemptBudget          attemptBudget `json:"attempt_budget"`
+}
+
+// attemptBudget describes recorded attempt counts, not future outcomes.
+// A redrive starts a fresh attempt budget for that run.
+type attemptBudget struct {
+	QueuedFinalAttempt   int `json:"queued_final_attempt"`
+	RunningFinalAttempt  int `json:"running_final_attempt"`
+	DeadLetterRedrivable int `json:"dead_letter_redrivable"`
+	DeadLetterExhausted  int `json:"dead_letter_exhausted"`
 }
 
 type earliestTime struct {
@@ -53,6 +63,9 @@ func summarizeQueue(jobs []Job) queueDiagnostics {
 		switch j.State {
 		case "queued":
 			out.Queued++
+			if j.Attempts == maxAttempts-1 {
+				out.AttemptBudget.QueuedFinalAttempt++
+			}
 			if j.Attempts > 0 {
 				out.QueuedRetries++
 			}
@@ -60,8 +73,17 @@ func summarizeQueue(jobs []Job) queueDiagnostics {
 			available.observe(j.Available, j.ID)
 		case "running":
 			out.Running++
+			if j.Attempts == maxAttempts {
+				out.AttemptBudget.RunningFinalAttempt++
+			}
 			claimed.observe(j.Updated, j.ID) // markClaimed stamps the current lease acquisition
 			expiry.observe(j.LeaseUntil, j.ID)
+		case "dead_letter":
+			if j.Redrives < maxRedrives {
+				out.AttemptBudget.DeadLetterRedrivable++
+			} else {
+				out.AttemptBudget.DeadLetterExhausted++
+			}
 		}
 	}
 	out.OldestQueuedCreated, out.OldestQueuedJobID = created.result()

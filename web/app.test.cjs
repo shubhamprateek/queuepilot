@@ -128,4 +128,28 @@ test("diagnostic links inspect exact snapshot jobs and queued retries without re
  await get("refresh").onclick();
  assert.equal(focused,get("filter"),"removed reference preserves a sensible focus target");
  assert.ok(!buttons().some(b=>b.dataset.diagnostic==="earliest_available_job_id"));
+ // A fresh redrive has three attempts left despite cumulative attempts.
+ const budgetJobs=[job(1,"queued",2),job(2,"running",3),job(3,"dead_letter",3),{...job(4,"dead_letter",3),redrives:3,total_attempts:12,version:12},{...job(5,"queued",0),redrives:1,total_attempts:3,version:3}];
+ const budget={queued_final_attempt:1,running_final_attempt:1,dead_letter_redrivable:1,dead_letter_exhausted:1};
+ const budgetDiagnostics={...d,queued:2,running:1,queued_retries:1,oldest_queued_job_id:1,earliest_available_job_id:1,oldest_running_job_id:2,earliest_lease_job_id:2,attempt_budget:budget};
+ response={...filled,jobs:budgetJobs,diagnostics:budgetDiagnostics};
+ await get("refresh").onclick();
+ const beforeFilterCalls=calls;
+ for(const [key,id] of [["queued_final_attempt",1],["running_final_attempt",2],["dead_letter_redrivable",3],["dead_letter_exhausted",4]]){
+  const button=buttons().find(b=>b.dataset.diagnostic===key);
+  assert.ok(button);
+  button.onclick();
+  assert.equal(get("filter").value,key);
+  assert.deepEqual(get("jobs").querySelectorAll("article[data-job]").map(el=>el.dataset.job),[id+":card"]);
+  assert.equal(focused,get("filter"));
+ }
+ assert.equal(calls,beforeFilterCalls);
+ response={...response,diagnostics:{...budgetDiagnostics,attempt_budget:{...budget,dead_letter_exhausted:0}}};
+ await get("refresh").onclick();
+ assert.match(get("queue-state").textContent,/Unable to refresh/);
+ assert.ok(buttons().some(b=>b.dataset.diagnostic==="dead_letter_exhausted"));
+ response={...filled,diagnostics:d};
+ await get("refresh").onclick();
+ assert.ok(!buttons().some(b=>b.dataset.diagnostic==="dead_letter_exhausted"),"legacy response keeps existing diagnostics only");
+
 });
