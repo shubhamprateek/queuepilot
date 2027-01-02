@@ -261,7 +261,7 @@ func (p *postgresQueue) claimJob(ctx context.Context) (Job, bool, error) {
 			return Job{}, false, err
 		}
 		for _, j := range expired {
-			retry(&j, now, "worker lease expired")
+			retry(&j, now, leaseExpiredReason)
 			if err := updateLockedJob(ctx, tx, j, j.Version); err != nil {
 				return Job{}, false, err
 			}

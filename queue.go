@@ -16,11 +16,12 @@ import (
 )
 
 const (
-	maxJobs       = 200
-	maxAttempts   = 3
-	maxRedrives   = 3
-	maxInput      = 4096
-	leaseDuration = 5 * time.Second
+	maxJobs            = 200
+	maxAttempts        = 3
+	maxRedrives        = 3
+	maxInput           = 4096
+	leaseDuration      = 5 * time.Second
+	leaseExpiredReason = "worker lease expired"
 )
 
 var keyPattern = regexp.MustCompile("^[A-Za-z0-9._-]{1,64}$")
@@ -277,7 +278,7 @@ func (q *Queue) claimWithClock(ctx context.Context, clock func() time.Time) (Job
 	changed := false
 	for i := range next {
 		if next[i].State == "running" && !now.Before(next[i].LeaseUntil) {
-			retry(&next[i], now, "worker lease expired")
+			retry(&next[i], now, leaseExpiredReason)
 			changed = true
 		}
 	}

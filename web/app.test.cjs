@@ -153,3 +153,44 @@ test("diagnostic links inspect exact snapshot jobs and queued retries without re
  assert.ok(!buttons().some(b=>b.dataset.diagnostic==="dead_letter_exhausted"),"legacy response keeps existing diagnostics only");
 
 });
+
+test("lease recovery counts use committed reasons, filter without requests, and reject inconsistent refreshes", async()=>{
+ const elements=new Map();
+ class Element{
+  constructor(tag){this.tag=tag;this.value="";this.textContent="";this.children=[];this.dataset={};}
+  append(...nodes){this.children.push(...nodes)}
+  replaceChildren(){this.children=[]}
+  focus(){}
+  setAttribute(){}
+  querySelectorAll(selector){
+   const found=[];
+   const matches=n=>selector.split(",").some(part=>{const [tag,attr]=part.split("[data-");return n.tag===tag&&Object.hasOwn(n.dataset,attr.slice(0,-1))});
+   const visit=n=>{if(matches(n))found.push(n);for(const c of n.children)visit(c)};
+   for(const child of this.children)visit(child);return found;
+  }
+ }
+ const get=id=>{if(!elements.has(id))elements.set(id,new Element(id));return elements.get(id)};
+ const t="2026-12-30T02:00:00Z";
+ const job=(id,state,error,attempts)=>({id,state,error,attempts,total_attempts:attempts,redrives:0,version:attempts,idempotency_key:"demo-"+id,spec:{kind:"word_count",input:"synthetic"},created:t,updated:t,available:t,lease_until:t});
+ const list=[job(1,"queued","worker lease expired",1),job(2,"dead_letter","worker lease expired",3),job(3,"queued","simulated transient failure",1),job(4,"running","",1)];
+ const diagnostics={queued:2,running:1,queued_retries:2,oldest_queued_created:t,earliest_available:t,oldest_running_claim:t,earliest_lease_expiry:t,lease_recovery:{queued_after_expiry:1,dead_letter_after_expiry:1}};
+ const initial={jobs:list,capacity:200,max_attempts:3,max_redrives:3,diagnostics};
+ let response=initial,calls=0;
+ const env={document:{getElementById:get,createElement:tag=>new Element(tag),activeElement:null},crypto:{getRandomValues:v=>v},fetch:async()=>{calls++;return {ok:true,json:async()=>response}},TextEncoder,setInterval:()=>{}};
+ await vm.runInNewContext(readFileSync("web/app.js","utf8"),env);
+ const buttons=()=>get("diagnostics-values").querySelectorAll("button[data-diagnostic]");
+ for(const [key,id] of [["queued_after_expiry",1],["dead_letter_after_expiry",2]]){
+  buttons().find(b=>b.dataset.diagnostic===key).onclick();
+  assert.equal(get("filter").value,key);
+  assert.deepEqual(get("jobs").querySelectorAll("article[data-job]").map(x=>x.dataset.job),[id+":card"]);
+ }
+ assert.equal(calls,1);
+ response={...initial,diagnostics:{...diagnostics,lease_recovery:{queued_after_expiry:2,dead_letter_after_expiry:1}}};
+ await get("refresh").onclick();
+ assert.match(get("queue-state").textContent,/Unable to refresh/);
+ assert.ok(buttons().some(b=>b.dataset.diagnostic==="queued_after_expiry"));
+ const {lease_recovery,...legacy}=diagnostics;
+ response={...initial,diagnostics:legacy};
+ await get("refresh").onclick();
+ assert.ok(!buttons().some(b=>b.dataset.diagnostic==="queued_after_expiry"));
+});
