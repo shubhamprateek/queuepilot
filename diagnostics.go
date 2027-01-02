@@ -19,6 +19,7 @@ type queueDiagnostics struct {
 	OldestRunningJobID     *int          `json:"oldest_running_job_id"`
 	EarliestLeaseJobID     *int          `json:"earliest_lease_job_id"`
 	AttemptBudget          attemptBudget `json:"attempt_budget"`
+	LeaseRecovery          leaseRecovery `json:"lease_recovery"`
 }
 
 // attemptBudget describes recorded attempt counts, not future outcomes.
@@ -28,6 +29,13 @@ type attemptBudget struct {
 	RunningFinalAttempt  int `json:"running_final_attempt"`
 	DeadLetterRedrivable int `json:"dead_letter_redrivable"`
 	DeadLetterExhausted  int `json:"dead_letter_exhausted"`
+}
+
+// Recovery is the last committed reason on retained jobs in these states.
+// A later claim or redrive clears it; there is no historical counter.
+type leaseRecovery struct {
+	QueuedAfterExpiry     int `json:"queued_after_expiry"`
+	DeadLetterAfterExpiry int `json:"dead_letter_after_expiry"`
 }
 
 type earliestTime struct {
@@ -63,6 +71,9 @@ func summarizeQueue(jobs []Job) queueDiagnostics {
 		switch j.State {
 		case "queued":
 			out.Queued++
+			if j.Error == leaseExpiredReason {
+				out.LeaseRecovery.QueuedAfterExpiry++
+			}
 			if j.Attempts == maxAttempts-1 {
 				out.AttemptBudget.QueuedFinalAttempt++
 			}
@@ -79,6 +90,9 @@ func summarizeQueue(jobs []Job) queueDiagnostics {
 			claimed.observe(j.Updated, j.ID) // markClaimed stamps the current lease acquisition
 			expiry.observe(j.LeaseUntil, j.ID)
 		case "dead_letter":
+			if j.Error == leaseExpiredReason {
+				out.LeaseRecovery.DeadLetterAfterExpiry++
+			}
 			if j.Redrives < maxRedrives {
 				out.AttemptBudget.DeadLetterRedrivable++
 			} else {

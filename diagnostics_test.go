@@ -180,3 +180,100 @@ func TestAttemptBudgetMixedSnapshot(t *testing.T) {
 		t.Fatalf("empty budget: %+v", got)
 	}
 }
+
+func TestLeaseRecoveryCommittedLifecycleAndRestart(t *testing.T) {
+	q := newQueue(t)
+	if _, _, err := q.submit("demo-lease", Spec{Kind: "word_count", Input: "synthetic fixture"}, start); err != nil {
+		t.Fatal(err)
+	}
+	check := func(want leaseRecovery) {
+		t.Helper()
+		if got := summarizeQueue(q.list()).LeaseRecovery; got != want {
+			t.Fatalf("lease recovery got %+v want %+v", got, want)
+		}
+	}
+	now := start
+	check(leaseRecovery{})
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		job, ok, err := q.claim(now)
+		if err != nil || !ok {
+			t.Fatal("claim", ok, err)
+		}
+		// Even after the deadline, read-only diagnostics use committed
+		// state instead of predicting recovery using a wall clock.
+		now = job.LeaseUntil
+		check(leaseRecovery{})
+		if _, ok, err = q.claim(now); err != nil || ok {
+			t.Fatal("unexpected immediate reclaim", ok, err)
+		}
+		if attempt < maxAttempts {
+			check(leaseRecovery{QueuedAfterExpiry: 1})
+			now = now.Add(delay(attempt))
+		} else {
+			check(leaseRecovery{DeadLetterAfterExpiry: 1})
+		}
+		q, err = openQueue(q.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if attempt < maxAttempts {
+			check(leaseRecovery{QueuedAfterExpiry: 1})
+		} else {
+			check(leaseRecovery{DeadLetterAfterExpiry: 1})
+		}
+		if err = q.finish(job.ID, job.Version, 3, "", job.LeaseUntil); err != errState {
+			t.Fatalf("stale completion accepted: %v", err)
+		}
+	}
+	dead, err := q.get(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = q.redrive(dead.ID, dead.Version, now); err != nil {
+		t.Fatal(err)
+	}
+	check(leaseRecovery{})
+	job, ok, err := q.claim(now)
+	if err != nil || !ok {
+		t.Fatal("redrive claim", err)
+	}
+	if err = q.finish(job.ID, job.Version, 3, "simulated transient failure", now); err != nil {
+		t.Fatal(err)
+	}
+	check(leaseRecovery{})
+}
+
+func TestLeaseRecoverySnapshotClassificationAndAPI(t *testing.T) {
+	jobs := []Job{
+		{State: "queued", Error: leaseExpiredReason}, {State: "dead_letter", Error: leaseExpiredReason},
+		{State: "running", Error: leaseExpiredReason}, {State: "succeeded", Error: leaseExpiredReason},
+		{State: "queued", Error: "simulated transient failure"}, {State: "dead_letter", Error: "invalid CSV (records must have consistent fields)"},
+	}
+	if got := summarizeQueue(jobs).LeaseRecovery; got != (leaseRecovery{QueuedAfterExpiry: 1, DeadLetterAfterExpiry: 1}) {
+		t.Fatal(got)
+	}
+	q := newQueue(t)
+	if _, _, err := q.submit("demo-recovery", Spec{Kind: "word_count", Input: "synthetic payload"}, start); err != nil {
+		t.Fatal(err)
+	}
+	j, ok, err := q.claim(start)
+	if err != nil || !ok {
+		t.Fatal(err)
+	}
+	if _, ok, err = q.claim(j.LeaseUntil); err != nil || ok {
+		t.Fatal(err)
+	}
+	a := app{q: q, host: "127.0.0.1", origin: "http://127.0.0.1"}
+	w := httptest.NewRecorder()
+	a.ServeHTTP(w, httptest.NewRequest(http.MethodGet, a.origin+"/api/jobs", nil))
+	var response struct {
+		Jobs        []Job            `json:"jobs"`
+		Diagnostics queueDiagnostics `json:"diagnostics"`
+	}
+	if w.Code != 200 || json.Unmarshal(w.Body.Bytes(), &response) != nil || len(response.Jobs) != 1 || response.Jobs[0].Error != leaseExpiredReason || response.Diagnostics.LeaseRecovery != (leaseRecovery{QueuedAfterExpiry: 1}) {
+		t.Fatalf("bad API response %d", w.Code)
+	}
+	if got := q.list(); len(got) != 1 || got[0].State != "queued" || got[0].Version != j.Version {
+		t.Fatal("diagnostic mutated committed state")
+	}
+}

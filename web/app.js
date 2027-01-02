@@ -46,6 +46,13 @@ const budgetFields=[
  ["Dead letters with redrive budget","dead_letter_redrivable",(j,d)=>j.state==="dead_letter"&&j.redrives<d.max_redrives],
  ["Dead letters with no redrives left","dead_letter_exhausted",(j,d)=>j.state==="dead_letter"&&j.redrives>=d.max_redrives]
 ];
+// Only committed last-error reasons are classified. Running leases, even if
+// their recorded deadline is in the past, are not counted until recovery commits.
+const leaseFields=[
+ ["Queued after recorded lease expiry","queued_after_expiry",j=>j.state==="queued"&&j.error==="worker lease expired"],
+ ["Dead letter after recorded lease expiry","dead_letter_after_expiry",j=>j.state==="dead_letter"&&j.error==="worker lease expired"]
+];
+const diagnosticGroups=[["attempt_budget",budgetFields],["lease_recovery",leaseFields]];
 function diagnosticButton(label,key,action){
  const button=element("button",label,"secondary diagnostic-link");
  button.type="button";button.dataset.diagnostic=key;
@@ -79,13 +86,14 @@ function renderDiagnostics(data){
   if(d[idKey]!=null)value.append(diagnosticButton("View job #"+d[idKey],idKey,()=>viewJob(d[idKey])));
   diagnosticsValues.append(element("dt",label),value);
  }
- if(d.attempt_budget!==undefined){
-  for(const [label,budgetKey] of budgetFields){
-   const count=d.attempt_budget[budgetKey];
+ for(const [group,fields] of diagnosticGroups){
+  if(d[group]===undefined)continue;
+  for(const [label,metricKey] of fields){
+   const count=d[group][metricKey];
    const value=element("dd",String(count));
    if(count>0){
-    const button=diagnosticButton("Show jobs",budgetKey,()=>{
-     filter.value=budgetKey;render({restoreFocus:false});filter.focus();
+    const button=diagnosticButton("Show jobs",metricKey,()=>{
+     filter.value=metricKey;render({restoreFocus:false});filter.focus();
     });
     button.setAttribute("aria-label","Show jobs: "+label);
     value.append(button);
@@ -108,10 +116,12 @@ function validDiagnostics(data){
  const queued=data.jobs.filter(j=>j.state==="queued"),running=data.jobs.filter(j=>j.state==="running");
  if(d.queued!==queued.length||d.running!==running.length||
     d.queued_retries!==queued.filter(j=>j.attempts>0).length)return false;
- if(d.attempt_budget!==undefined){
-  const b=d.attempt_budget;
-  if(!b||typeof b!=="object"||Array.isArray(b)||data.max_attempts<1||data.max_redrives<0)return false;
-  if(!budgetFields.every(([,key,matches])=>b[key]===data.jobs.filter(j=>matches(j,data)).length))return false;
+ for(const [group,fields] of diagnosticGroups){
+  if(d[group]===undefined)continue;
+  const metrics=d[group];
+  if(!metrics||typeof metrics!=="object"||Array.isArray(metrics))return false;
+  if(group==="attempt_budget"&&(data.max_attempts<1||data.max_redrives<0))return false;
+  if(!fields.every(([,key,matches])=>metrics[key]===data.jobs.filter(j=>matches(j,data)).length))return false;
  }
  const hasReferences=diagnosticFields.some(([, , idKey])=>Object.hasOwn(d,idKey));
  for(const [,timeKey,idKey,state,jobTime] of diagnosticFields){
@@ -140,8 +150,8 @@ function render({restoreFocus=true}={}){
  counts.append(element("li",snapshot.jobs.length+" / "+snapshot.capacity+" retained"));
  renderDiagnostics(snapshot);
  jobs.replaceChildren();
- const budgetFilter=budgetFields.find(([,key])=>key===filter.value);
- const shown=snapshot.jobs.filter(j=>budgetFilter?budgetFilter[2](j,snapshot):
+ const metricFilter=diagnosticGroups.flatMap(([,fields])=>fields).find(([,key])=>key===filter.value);
+ const shown=snapshot.jobs.filter(j=>metricFilter?metricFilter[2](j,snapshot):
   filter.value==="queued_retry"?j.state==="queued"&&j.attempts>0:!filter.value||j.state===filter.value).slice().reverse();
  if(!shown.length)jobs.append(element("p",snapshot.jobs.length?"No matching jobs.":"No jobs yet."));
  for(const job of shown){

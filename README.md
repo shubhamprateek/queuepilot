@@ -161,3 +161,15 @@ another request. Counts are from the same committed snapshot: they do not
 predict success, indicate whether a lease is still valid, or guarantee a
 redrive will succeed (the server still validates its version and current
 state). Older servers without this object retain the existing diagnostics.
+
+The additive `diagnostics.lease_recovery` object counts queued jobs whose last
+committed retry reason is worker lease expiry (`queued_after_expiry`) and
+dead-letter jobs whose last committed failure reason is lease expiry
+(`dead_letter_after_expiry`). Both storage modes use the same existing
+persisted reason; no schema migration or new history is required. A subsequent
+claim or explicit redrive clears the previous reason, so these are current
+retained outcomes, not total lease expirations or available history. A running
+job whose recorded lease deadline has passed is not counted until a recovery
+transaction commits. Ordinary task failures do not contribute. Click a
+nonzero count to filter the last loaded snapshot; no new request or state
+change occurs. Older servers without these counts retain other diagnostics.
